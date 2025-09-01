@@ -1,0 +1,314 @@
+name: CI/CD Pipeline - Build and Push to ECR
+
+on:
+  push:
+    branches: [ main ]
+#  pull_request:
+#    branches: [ main ]
+
+env:
+  AWS_REGION: ap-northeast-2
+  ECR_REGISTRY: ${{ secrets.ECR_REGISTRY }}
+
+# 권한 설정 추가
+permissions:
+  contents: read
+
+# 동시성 제어 추가
+concurrency:
+  group: build-${{ github.ref }}-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      api-service: ${{ steps.changes.outputs.api-service }}
+      auth-service: ${{ steps.changes.outputs.auth-service }}
+      config-server: ${{ steps.changes.outputs.config-server }}
+      cook-service: ${{ steps.changes.outputs.cook-service }}
+      delivery-service: ${{ steps.changes.outputs.delivery-service }}
+      gateway-service: ${{ steps.changes.outputs.gateway-service }}
+      payment-service: ${{ steps.changes.outputs.payment-service }}
+      post-service: ${{ steps.changes.outputs.post-service }}
+      shop-service: ${{ steps.changes.outputs.shop-service }}
+      user-service: ${{ steps.changes.outputs.user-service }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed services
+        id: changes
+        run: |
+          # Get list of changed files with error handling
+          #   if [ "${{ github.event_name }}" == "pull_request" ]; then
+          #     echo "🔍 Pull Request detected - comparing with base branch"
+          #     CHANGED_FILES=$(git diff --name-only ${{ github.event.pull_request.base.sha }} ${{ github.sha }})
+          #   else
+          echo "🔍 Push event detected - analyzing changes"
+          # Handle special cases for push events
+          if [ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" ]; then
+            echo "⚠️  Initial commit or new branch detected - checking all files"
+            CHANGED_FILES=$(git ls-tree -r --name-only HEAD)
+          else
+            # Check if the before commit exists
+            if git cat-file -e ${{ github.event.before }} 2>/dev/null; then
+              CHANGED_FILES=$(git diff --name-only ${{ github.event.before }} ${{ github.sha }})
+            else
+              echo "⚠️  Previous commit not found - treating as initial commit"
+              CHANGED_FILES=$(git ls-tree -r --name-only HEAD)
+            fi
+          fi
+          # fi
+          
+          # Validate that we have changed files data
+          if [ -z "$CHANGED_FILES" ]; then
+            echo "⚠️  No changed files detected - this might be an empty commit"
+            echo "Changed files: (empty)"
+          else
+            echo "📋 Changed files:"
+            echo "$CHANGED_FILES" | while IFS= read -r file; do
+              echo "  - $file"
+            done
+          fi
+          
+          # Define services array
+          services=("api-service" "auth-service" "config-server" "cook-service" "delivery-service" 
+                   "gateway-service" "payment-service" "post-service" "shop-service" "user-service")
+          
+          echo ""
+          echo "🔎 Checking services for changes..."
+          echo ""
+          
+          # Check each service for changes
+          for service in "${services[@]}"; do
+            if echo "$CHANGED_FILES" | grep -q "^${service}/"; then
+              echo "${service}=true" >> $GITHUB_OUTPUT
+              echo "✅ ${service} - CHANGED (will be built)"
+          
+              # Show which files changed in this service
+              changed_service_files=$(echo "$CHANGED_FILES" | grep "^${service}/" | head -3)
+              echo "   📄 Changed files:"
+              echo "$changed_service_files" | while IFS= read -r file; do
+                [ -n "$file" ] && echo "      - $file"
+              done
+          
+              # Show if there are more files
+              total_changed=$(echo "$CHANGED_FILES" | grep -c "^${service}/" || echo "0")
+              if [ "$total_changed" -gt 3 ]; then
+                echo "      ... and $((total_changed - 3)) more files"
+              fi
+              echo ""
+            else
+              echo "${service}=false" >> $GITHUB_OUTPUT
+              echo "⏭️  ${service} - NO CHANGES (will be skipped)"
+            fi
+          done
+          
+          # Summary
+          echo ""
+          echo "📊 Summary:"
+          changed_count=0
+          for service in "${services[@]}"; do
+            if echo "$CHANGED_FILES" | grep -q "^${service}/"; then
+              changed_count=$((changed_count + 1))
+            fi
+          done
+          
+          echo "   🔨 Services to build: $changed_count/${#services[@]}"
+          echo "   📋 Total changed files: $(echo "$CHANGED_FILES" | wc -l)"
+          echo "   🌿 Branch: ${{ github.ref_name }}"
+          echo "   📝 Commit: ${{ github.sha }}"
+
+  build-and-push:
+    needs: detect-changes
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [
+          {name: "api-service", changed: "${{ needs.detect-changes.outputs.api-service }}"},
+          {name: "auth-service", changed: "${{ needs.detect-changes.outputs.auth-service }}"},
+          {name: "config-server", changed: "${{ needs.detect-changes.outputs.config-server }}"},
+          {name: "cook-service", changed: "${{ needs.detect-changes.outputs.cook-service }}"},
+          {name: "delivery-service", changed: "${{ needs.detect-changes.outputs.delivery-service }}"},
+          {name: "gateway-service", changed: "${{ needs.detect-changes.outputs.gateway-service }}"},
+          {name: "payment-service", changed: "${{ needs.detect-changes.outputs.payment-service }}"},
+          {name: "post-service", changed: "${{ needs.detect-changes.outputs.post-service }}"},
+          {name: "shop-service", changed: "${{ needs.detect-changes.outputs.shop-service }}"},
+          {name: "user-service", changed: "${{ needs.detect-changes.outputs.user-service }}"}
+        ]
+
+    steps:
+      - name: Skip if no changes
+        if: matrix.service.changed == 'false'
+        run: |
+          echo "⏭️  Skipping ${{ matrix.service.name }} - no changes detected"
+          exit 0
+
+      - name: Checkout code
+        if: matrix.service.changed == 'true'
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        if: matrix.service.changed == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ECR 리포지토리 자동 생성 기능 추가
+      - name: Ensure ECR repository exists
+        if: matrix.service.changed == 'true'
+        run: |
+          aws ecr describe-repositories --repository-names "${{ matrix.service.name }}" >/dev/null 2>&1 \
+          || aws ecr create-repository --repository-name "${{ matrix.service.name }}" >/dev/null
+
+      - name: Login to Amazon ECR
+        if: matrix.service.changed == 'true'
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        if: matrix.service.changed == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      # 원본과 동일한 태그 전략으로 수정
+      - name: Extract metadata
+        if: matrix.service.changed == 'true'
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.ECR_REGISTRY }}/${{ matrix.service.name }}
+          tags: |
+            type=raw,value=${{ github.ref_name }}-latest
+            type=sha,format=short,prefix=
+            type=raw,value=latest,enable=${{ github.ref_name == 'main' }}
+
+      - name: Build and push Docker image (config-server)
+        if: matrix.service.changed == 'true' && matrix.service.name == 'config-server'
+        uses: docker/build-push-action@v5
+        with:
+          context: ./config-server
+          file: ./config-server/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64
+          build-args: |
+            GIT_USERNAME=${{ secrets.GIT_USERNAME }}
+            GIT_PASSWORD=${{ secrets.GIT_PASSWORD }}
+
+      - name: Build and push Docker image (others)
+        if: matrix.service.changed == 'true' && matrix.service.name != 'config-server'
+        uses: docker/build-push-action@v5
+        with:
+          context: ./${{ matrix.service.name }}
+          file: ./${{ matrix.service.name }}/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64
+
+      - name: Print pushed tags
+        if: matrix.service.changed == 'true'
+        run: |
+          echo "Image: ${{ env.ECR_REGISTRY }}/${{ matrix.service.name }}"
+          echo "Tags:"
+          echo "${{ steps.meta.outputs.tags }}"
+
+      # main 브랜치에 push 된 경우에만 sobok-infra values 업데이트 (조건 수정)
+      - name: Install yq
+        if: matrix.service.changed == 'true' && github.event_name == 'push' && github.ref_name == 'main'
+        run: |
+          sudo curl -L https://github.com/mikefarah/yq/releases/download/v4.43.1/yq_linux_amd64 \
+            -o /usr/local/bin/yq && sudo chmod +x /usr/local/bin/yq
+
+      - name: Bump image tag in sobok-infra (main only)
+        if: matrix.service.changed == 'true' && github.event_name == 'push' && github.ref_name == 'main'
+        env:
+          PAT: ${{ secrets.INFRA_TOKEN }}
+          EMAIL: ${{ secrets.INFRA_EMAIL }}
+          NAME: ${{ secrets.INFRA_NAME }}
+        run: |
+          set -e
+          REPO_URL="https://${PAT}@github.com/playdata-8th-full-stack-baedal-service/sobok-infra.git"
+          git clone "$REPO_URL"
+          
+          # ✅ 커밋 SHA 먼저 추출 (repo 루트에서)
+          cd sobok-infra
+          git config user.email "$EMAIL"
+          git config user.name "$NAME"
+          
+          SHORT_SHA=$(git rev-parse --short $GITHUB_SHA)
+          
+          # ✅ 비어있으면 실패 처리
+          if [ -z "$SHORT_SHA" ]; then
+          echo "❌ SHORT_SHA is empty. Aborting..."
+          exit 1
+          fi
+          
+          # ✅ 서비스 디렉토리로 이동
+          cd msa-chart/charts/${{ matrix.service.name }}
+          
+          # 최신 반영
+          git pull --rebase origin main || true
+          
+          echo "🧪 Before:"
+          yq '.image.tag' values.yaml
+
+          echo "🧪 SHORT_SHA is: $SHORT_SHA"
+          
+          yq -i ".image.tag = \"$SHORT_SHA\"" values.yaml
+          
+          echo "✅ After:"
+          yq '.image.tag' values.yaml
+
+          git add values.yaml
+          git commit -m "chore(${{ matrix.service.name }}): bump image.tag to ${SHORT_SHA}" || echo "No changes to commit"
+
+          # push가 실패하면 CI 실패 처리
+          git push origin main
+
+  notify-completion:
+    needs: [ detect-changes, build-and-push ]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Deployment Summary
+        run: |
+          echo "## 🏗️ Build Summary" >> $GITHUB_STEP_SUMMARY
+          echo "| Service | Status | Changed |" >> $GITHUB_STEP_SUMMARY
+          echo "|---------|--------|---------|" >> $GITHUB_STEP_SUMMARY
+          
+          declare -A changed_services=(
+            ["api-service"]="${{ needs.detect-changes.outputs.api-service }}"
+            ["auth-service"]="${{ needs.detect-changes.outputs.auth-service }}"
+            ["config-server"]="${{ needs.detect-changes.outputs.config-server }}"
+            ["cook-service"]="${{ needs.detect-changes.outputs.cook-service }}"
+            ["delivery-service"]="${{ needs.detect-changes.outputs.delivery-service }}"
+            ["gateway-service"]="${{ needs.detect-changes.outputs.gateway-service }}"
+            ["payment-service"]="${{ needs.detect-changes.outputs.payment-service }}"
+            ["post-service"]="${{ needs.detect-changes.outputs.post-service }}"
+            ["shop-service"]="${{ needs.detect-changes.outputs.shop-service }}"
+            ["user-service"]="${{ needs.detect-changes.outputs.user-service }}"
+          )
+          
+          for service in "${!changed_services[@]}"; do
+            changed="${changed_services[$service]}"
+            if [ "$changed" == "true" ]; then
+              echo "| $service | ✅ Built | ✅ |" >> $GITHUB_STEP_SUMMARY
+            else
+              echo "| $service | ⏭️ Skipped | ❌ |" >> $GITHUB_STEP_SUMMARY
+            fi
+          done
+          
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "🎯 **Commit SHA**: \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "🌿 **Branch**: \`${{ github.ref_name }}\`" >> $GITHUB_STEP_SUMMARY
